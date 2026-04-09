@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 import torch
 import numpy as np
 import collections
@@ -8,6 +8,8 @@ from abc import ABC, abstractmethod
 import logging
 import comfy.model_management
 import comfy.patcher_extension
+import comfy.utils
+import comfy.conds
 if TYPE_CHECKING:
     from comfy.model_base import BaseModel
     from comfy.model_patcher import ModelPatcher
@@ -51,12 +53,13 @@ class ContextHandlerABC(ABC):
 
 
 class IndexListContextWindow(ContextWindowABC):
-    def __init__(self, index_list: list[int], dim: int=0, total_frames: int=0):
+    def __init__(self, index_list: list[int], dim: int=0, total_frames: int=0, modality_windows: dict=None):
         self.index_list = index_list
         self.context_length = len(index_list)
         self.dim = dim
         self.total_frames = total_frames
         self.center_ratio = (min(index_list) + max(index_list)) / (2 * total_frames)
+        self.modality_windows = modality_windows  # dict of {mod_idx: IndexListContextWindow}
 
     def get_tensor(self, full: torch.Tensor, device=None, dim=None, retain_index_list=[]) -> torch.Tensor:
         if dim is None:
@@ -137,6 +140,88 @@ def slice_cond(cond_value, window: IndexListContextWindow, x_in: torch.Tensor, d
     return cond_value._copy_with(sliced)
 
 
+def compute_guide_overlap(guide_entries: list[dict], window_index_list: list[int]):
+    """Compute which concatenated guide frames overlap with a context window.
+
+    Args:
+        guide_entries: list of guide_attention_entry dicts
+        window_index_list: the window's frame indices into the video portion
+
+    Returns:
+        suffix_indices: indices into the guide_frames tensor for frame selection
+        overlap_info: list of (entry_idx, overlap_count) for guide_attention_entries adjustment
+        kf_local_positions: window-local frame positions for keyframe_idxs regeneration
+        total_overlap: total number of overlapping guide frames
+    """
+    window_set = set(window_index_list)
+    window_list = list(window_index_list)
+    suffix_indices = []
+    overlap_info = []
+    kf_local_positions = []
+    suffix_base = 0
+
+    for entry_idx, entry in enumerate(guide_entries):
+        latent_start = entry.get("latent_start", None)
+        if latent_start is None:
+            raise ValueError("guide_attention_entry missing required 'latent_start'.")
+        guide_len = entry["latent_shape"][0]
+        entry_overlap = 0
+
+        for local_offset in range(guide_len):
+            video_pos = latent_start + local_offset
+            if video_pos in window_set:
+                suffix_indices.append(suffix_base + local_offset)
+                kf_local_positions.append(window_list.index(video_pos))
+                entry_overlap += 1
+
+        if entry_overlap > 0:
+            overlap_info.append((entry_idx, entry_overlap))
+        suffix_base += guide_len
+
+    return suffix_indices, overlap_info, kf_local_positions, len(suffix_indices)
+
+
+def inject_guide_frames_into_window(video_slice: torch.Tensor, window: ContextWindowABC,
+                                    window_data: 'WindowingContext', dim: int) -> tuple[torch.Tensor, int]:
+    """Inject overlapping guide frames into a context window slice.
+
+    Determines which guide frames overlap with this window's indices, concatenates
+    them onto the video slice, and sets window attributes for downstream conditioning resize.
+
+    Returns (augmented_slice, num_guide_frames_added).
+    """
+    guide_entries = window_data.aux_data["guide_entries"]
+    guide_frames = window_data.guide_frames
+    overlap = compute_guide_overlap(guide_entries, window.index_list)
+    suffix_idx, overlap_info, kf_local_pos, guide_frame_count = overlap
+    window.guide_frames_indices = suffix_idx
+    window.guide_overlap_info = overlap_info
+    window.guide_kf_local_positions = kf_local_pos
+
+    # Derive per-overlap-entry latent_downscale_factor from guide entry latent_shape vs guide frame spatial dims.
+    # guide_frames has full (post-dilation) spatial dims; entry["latent_shape"] has pre-dilation dims.
+    guide_downscale_factors = []
+    if guide_frame_count > 0:
+        full_H = guide_frames.shape[3]
+        for entry_idx, _ in overlap_info:
+            entry_H = guide_entries[entry_idx]["latent_shape"][1]
+            guide_downscale_factors.append(full_H // entry_H)
+    window.guide_downscale_factors = guide_downscale_factors
+
+    if guide_frame_count > 0:
+        idx = tuple([slice(None)] * dim + [suffix_idx])
+        sliced_guide = guide_frames[idx]
+        return torch.cat([video_slice, sliced_guide], dim=dim), guide_frame_count
+    return video_slice, 0
+
+
+@dataclass
+class WindowingContext:
+    tensor: torch.Tensor
+    guide_frames: torch.Tensor | None
+    aux_data: Any
+    latent_shapes: list | None
+
 @dataclass
 class ContextSchedule:
     name: str
@@ -165,10 +250,83 @@ class IndexListContextHandler(ContextHandlerABC):
 
         self.callbacks = {}
 
+    @staticmethod
+    def _get_latent_shapes(conds):
+        for cond_list in conds:
+            if cond_list is None:
+                continue
+            for cond_dict in cond_list:
+                model_conds = cond_dict.get('model_conds', {})
+                if 'latent_shapes' in model_conds:
+                    return model_conds['latent_shapes'].cond
+        return None
+
+    @staticmethod
+    def _unpack(combined_latent, latent_shapes):
+        if latent_shapes is not None and len(latent_shapes) > 1:
+            return comfy.utils.unpack_latents(combined_latent, latent_shapes)
+        return [combined_latent]
+
+    @staticmethod
+    def _pack(latents):
+        if len(latents) > 1:
+            return comfy.utils.pack_latents(latents)
+        return latents[0], [latents[0].shape]
+
+    @staticmethod
+    def _patch_latent_shapes(sub_conds, new_shapes):
+        for cond_list in sub_conds:
+            if cond_list is None:
+                continue
+            for cond_dict in cond_list:
+                model_conds = cond_dict.get('model_conds', {})
+                if 'latent_shapes' in model_conds:
+                    model_conds['latent_shapes'] = comfy.conds.CONDConstant(new_shapes)
+
+    def _build_window_data(self, x_in: torch.Tensor, conds: list[list[dict]]) -> WindowingContext:
+        latent_shapes = self._get_latent_shapes(conds)
+        is_multimodal = latent_shapes is not None and len(latent_shapes) > 1
+        if is_multimodal:
+            video_latent = comfy.utils.unpack_latents(x_in, latent_shapes)[0]
+        else:
+            video_latent = x_in
+
+        guide_entries = None
+        for cond_list in conds:
+            if cond_list is None:
+                continue
+            for cond_dict in cond_list:
+                model_conds = cond_dict.get('model_conds', {})
+                entries = model_conds.get('guide_attention_entries')
+                if entries is not None and hasattr(entries, 'cond') and entries.cond:
+                    guide_entries = entries.cond
+                    break
+            if guide_entries is not None:
+                break
+
+        guide_frame_count = sum(e["latent_shape"][0] for e in guide_entries) if guide_entries is not None else 0
+        primary_frame_count = video_latent.size(self.dim) - guide_frame_count
+        primary_frames = video_latent.narrow(self.dim, 0, primary_frame_count)
+        guide_frames = video_latent.narrow(self.dim, primary_frame_count, guide_frame_count) if guide_frame_count > 0 else None
+
+        if guide_frame_count > 0:
+            aux_data = {"guide_entries": guide_entries}
+        else:
+            aux_data = None
+
+        return WindowingContext(
+            tensor=primary_frames, guide_frames=guide_frames, aux_data=aux_data,
+            latent_shapes=latent_shapes)
+
     def should_use_context(self, model: BaseModel, conds: list[list[dict]], x_in: torch.Tensor, timestep: torch.Tensor, model_options: dict[str]) -> bool:
-        # for now, assume first dim is batch - should have stored on BaseModel in actual implementation
-        if x_in.size(self.dim) > self.context_length:
-            logging.info(f"Using context windows {self.context_length} with overlap {self.context_overlap} for {x_in.size(self.dim)} frames.")
+        self._window_data = self._build_window_data(x_in, conds)
+        video_frames = self._window_data.tensor.size(self.dim)
+        guide_frames = self._window_data.guide_frames.size(self.dim) if self._window_data.guide_frames is not None else 0
+        if video_frames > self.context_length:
+            if guide_frames > 0:
+                logging.info(f"Using context windows {self.context_length} with overlap {self.context_overlap} for {video_frames} video frames ({guide_frames} guide frames).")
+            else:
+                logging.info(f"Using context windows {self.context_length} with overlap {self.context_overlap} for {video_frames} frames.")
             if self.cond_retain_index_list:
                 logging.info(f"Retaining original cond for indexes: {self.cond_retain_index_list}")
             return True
@@ -277,6 +435,16 @@ class IndexListContextHandler(ContextHandlerABC):
     def execute(self, calc_cond_batch: Callable, model: BaseModel, conds: list[list[dict]], x_in: torch.Tensor, timestep: torch.Tensor, model_options: dict[str]):
         self._model = model
         self.set_step(timestep, model_options)
+
+        window_data = self._window_data
+        is_multimodal = window_data.latent_shapes is not None and len(window_data.latent_shapes) > 1
+        has_guide_frames = window_data.guide_frames is not None and window_data.guide_frames.size(self.dim) > 0
+
+        # if multimodal or has concatenated guide frames on noise latent, use the extended execute path
+        if is_multimodal or has_guide_frames:
+            return self._execute_extended(calc_cond_batch, model, conds, x_in, timestep, model_options, window_data)
+
+        # basic legacy execution path for single-modal video latent with no guide frames concatenated
         context_windows = self.get_context_windows(model, x_in, model_options)
         enumerated_context_windows = list(enumerate(context_windows))
 
@@ -296,17 +464,134 @@ class IndexListContextHandler(ContextHandlerABC):
                 self.combine_context_window_results(x_in, result.sub_conds_out, result.sub_conds, result.window, result.window_idx, len(enumerated_context_windows), timestep,
                                             conds_final, counts_final, biases_final)
         try:
-            # finalize conds
             if self.fuse_method.name == ContextFuseMethods.RELATIVE:
-                # relative is already normalized, so return as is
                 del counts_final
                 return conds_final
             else:
-                # normalize conds via division by context usage counts
                 for i in range(len(conds_final)):
                     conds_final[i] /= counts_final[i]
                 del counts_final
                 return conds_final
+        finally:
+            for callback in comfy.patcher_extension.get_all_callbacks(IndexListCallbacks.EXECUTE_CLEANUP, self.callbacks):
+                callback(self, model, x_in, conds, timestep, model_options)
+
+    def _execute_extended(self, calc_cond_batch: Callable, model: BaseModel, conds: list[list[dict]], x_in: torch.Tensor,
+                            timestep: torch.Tensor, model_options: dict[str],
+                            window_data: WindowingContext):
+        """Extended execute path for multimodal models and models with guide frames appended to the noise latent."""
+
+        latents = self._unpack(x_in, window_data.latent_shapes)
+        is_multimodal = window_data.latent_shapes is not None and len(window_data.latent_shapes) > 1
+
+        primary_frames = window_data.tensor
+        context_windows = self.get_context_windows(model, primary_frames, model_options)
+        enumerated_context_windows = list(enumerate(context_windows))
+        total_windows = len(enumerated_context_windows)
+
+        # Accumulators sized to video portion for primary, full for other modalities
+        accum_shape_refs = list(latents)
+        if window_data.guide_frames is not None:
+            accum_shape_refs[0] = primary_frames
+
+        accum = [[torch.zeros_like(m) for _ in conds] for m in accum_shape_refs]
+        if self.fuse_method.name == ContextFuseMethods.RELATIVE:
+            counts = [[torch.ones(get_shape_for_dim(m, self.dim), device=m.device) for _ in conds] for m in accum_shape_refs]
+        else:
+            counts = [[torch.zeros(get_shape_for_dim(m, self.dim), device=m.device) for _ in conds] for m in accum_shape_refs]
+        biases = [[([0.0] * m.shape[self.dim]) for _ in conds] for m in accum_shape_refs]
+
+        for callback in comfy.patcher_extension.get_all_callbacks(IndexListCallbacks.EXECUTE_START, self.callbacks):
+            callback(self, model, x_in, conds, timestep, model_options)
+
+        for window_idx, window in enumerated_context_windows:
+            comfy.model_management.throw_exception_if_processing_interrupted()
+
+            # Per-modality window indices
+            if is_multimodal:
+                map_shapes = window_data.latent_shapes
+                if primary_frames.size(self.dim) != latents[0].size(self.dim):
+                    map_shapes = list(window_data.latent_shapes)
+                    video_shape = list(window_data.latent_shapes[0])
+                    video_shape[self.dim] = primary_frames.size(self.dim)
+                    map_shapes[0] = torch.Size(video_shape)
+                try:
+                    per_modality_indices = model.map_context_window_to_modalities(
+                        window.index_list, map_shapes, self.dim)
+                except AttributeError:
+                    raise NotImplementedError(
+                        f"{type(model).__name__} must implement map_context_window_to_modalities for multimodal context windows.")
+                modality_windows = {}
+                for mod_idx in range(1, len(latents)):
+                    modality_windows[mod_idx] = IndexListContextWindow(
+                        per_modality_indices[mod_idx], dim=self.dim,
+                        total_frames=latents[mod_idx].shape[self.dim])
+                window = IndexListContextWindow(
+                    window.index_list, dim=self.dim, total_frames=primary_frames.shape[self.dim],
+                    modality_windows=modality_windows)
+
+            # Build per-modality windows list
+            per_modality_windows_list = [window]
+            if is_multimodal:
+                for mod_idx in range(1, len(latents)):
+                    per_modality_windows_list.append(modality_windows[mod_idx])
+
+            # Slice video, then inject overlapping guide frames if present
+            sliced_video = per_modality_windows_list[0].get_tensor(primary_frames, retain_index_list=self.cond_retain_index_list)
+            if window_data.aux_data is not None:
+                sliced_primary, num_guide_frames = inject_guide_frames_into_window(sliced_video, window, window_data, self.dim)
+            else:
+                sliced_primary, num_guide_frames = sliced_video, 0
+            logging.info(f"Context window {window_idx + 1}/{total_windows}: frames {window.index_list[0]}-{window.index_list[-1]} of {primary_frames.shape[self.dim]}"
+                         + (f" (+{num_guide_frames} guide frames)" if num_guide_frames > 0 else "")
+                         + (f" [{len(latents)} modalities]" if is_multimodal else ""))
+            sliced = [sliced_primary] + [per_modality_windows_list[mi].get_tensor(latents[mi]) for mi in range(1, len(latents))]
+
+            sub_x, sub_shapes = self._pack(sliced)
+
+            for callback in comfy.patcher_extension.get_all_callbacks(IndexListCallbacks.EVALUATE_CONTEXT_WINDOWS, self.callbacks):
+                callback(self, model, x_in, conds, timestep, model_options, window_idx, window, model_options, None, None)
+
+            model_options["transformer_options"]["context_window"] = window
+            sub_timestep = window.get_tensor(timestep, dim=0)
+            sub_conds = [self.get_resized_cond(cond, primary_frames, window) for cond in conds]
+            if is_multimodal:
+                self._patch_latent_shapes(sub_conds, sub_shapes)
+
+            sub_conds_out = calc_cond_batch(model, sub_conds, sub_x, sub_timestep, model_options)
+
+            # Unpack output per modality
+            out_per_modality = [self._unpack(sub_conds_out[i], sub_shapes) for i in range(len(sub_conds_out))]
+
+            # Strip guide frames from primary output before accumulation
+            if num_guide_frames > 0:
+                window_len = len(window.index_list)
+                for ci in range(len(sub_conds_out)):
+                    out_per_modality[ci][0] = out_per_modality[ci][0].narrow(self.dim, 0, window_len)
+
+            # Accumulate per modality
+            for mod_idx in range(len(accum_shape_refs)):
+                mw = per_modality_windows_list[mod_idx]
+                sub_conds_out_per_modality = [out_per_modality[ci][mod_idx] for ci in range(len(sub_conds_out))]
+                self.combine_context_window_results(
+                    accum_shape_refs[mod_idx], sub_conds_out_per_modality, sub_conds, mw,
+                    window_idx, total_windows, timestep,
+                    accum[mod_idx], counts[mod_idx], biases[mod_idx])
+
+        try:
+            result = []
+            for ci in range(len(conds)):
+                finalized = []
+                for mod_idx in range(len(accum_shape_refs)):
+                    if self.fuse_method.name != ContextFuseMethods.RELATIVE:
+                        accum[mod_idx][ci] /= counts[mod_idx][ci]
+                    f = accum[mod_idx][ci]
+                    if mod_idx == 0 and window_data.guide_frames is not None:
+                        f = torch.cat([f, window_data.guide_frames], dim=self.dim)
+                    finalized.append(f)
+                packed, _ = self._pack(finalized)
+                result.append(packed)
+            return result
         finally:
             for callback in comfy.patcher_extension.get_all_callbacks(IndexListCallbacks.EXECUTE_CLEANUP, self.callbacks):
                 callback(self, model, x_in, conds, timestep, model_options)
@@ -374,7 +659,10 @@ def _prepare_sampling_wrapper(executor, model, noise_shape: torch.Tensor, *args,
     handler: IndexListContextHandler = model_options.get("context_handler", None)
     if handler is not None:
         noise_shape = list(noise_shape)
-        noise_shape[handler.dim] = min(noise_shape[handler.dim], handler.context_length)
+        # Guard: only clamp when dim is within bounds and the value is meaningful
+        # (packed multimodal tensors have noise_shape=[B,1,flat] where flat is not frame count)
+        if handler.dim < len(noise_shape) and noise_shape[handler.dim] > handler.context_length:
+            noise_shape[handler.dim] = min(noise_shape[handler.dim], handler.context_length)
     return executor(model, noise_shape, *args, **kwargs)
 
 
@@ -395,7 +683,25 @@ def _sampler_sample_wrapper(executor, guider, sigmas, extra_args, callback, nois
         raise Exception("context_handler not found in sampler_sample_wrapper; this should never happen, something went wrong.")
     if not handler.freenoise:
         return executor(guider, sigmas, extra_args, callback, noise, *args, **kwargs)
-    noise = apply_freenoise(noise, handler.dim, handler.context_length, handler.context_overlap, extra_args["seed"])
+
+    # For packed multimodal tensors (e.g. LTXAV), noise is [B, 1, flat] and FreeNoise
+    # must only shuffle the video portion. Unpack, apply to video, repack.
+    latent_shapes = IndexListContextHandler._get_latent_shapes(
+        [guider.conds.get('positive', guider.conds.get('negative', []))])
+
+    if latent_shapes is not None and len(latent_shapes) > 1:
+        modalities = comfy.utils.unpack_latents(noise, latent_shapes)
+        video_total = latent_shapes[0][handler.dim]
+        modalities[0] = apply_freenoise(modalities[0], handler.dim, handler.context_length, handler.context_overlap, extra_args["seed"])
+        for i in range(1, len(modalities)):
+            mod_total = latent_shapes[i][handler.dim]
+            ratio = mod_total / video_total if video_total > 0 else 1
+            mod_ctx_len = max(round(handler.context_length * ratio), 1)
+            mod_ctx_overlap = max(round(handler.context_overlap * ratio), 0)
+            modalities[i] = apply_freenoise(modalities[i], handler.dim, mod_ctx_len, mod_ctx_overlap, extra_args["seed"])
+        noise, _ = comfy.utils.pack_latents(modalities)
+    else:
+        noise = apply_freenoise(noise, handler.dim, handler.context_length, handler.context_overlap, extra_args["seed"])
 
     return executor(guider, sigmas, extra_args, callback, noise, *args, **kwargs)
 
